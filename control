@@ -6,5 +6,5 @@ Description: bindfs mount tool
 Maintainer: zhaonan
 Author: zhaonan
 Section: System
-Icon: https://raw.githubusercontent.com/Tsangbaby/mount_bindfs/fix/boot-hang/icon.png
+Icon: https://raw.githubusercontent.com/Tsangbaby/mount_bindfs/main/icon.png
 Depends: firmware (>= 14.0), preferenceloader
