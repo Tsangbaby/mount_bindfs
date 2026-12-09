@@ -5,8 +5,15 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#include <pthread.h>
 #include <dirent.h>
+#include <errno.h>
+#include <time.h>
+#include <stdarg.h>
+#include <fcntl.h>
+#include <notify.h>
+#include <copyfile.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <roothide.h>
 #include "libjailbreak_min.h"
@@ -17,6 +24,93 @@
 
 static const char *PREFS_PATH = "/var/mobile/Library/Preferences/com.nan.auto-bindfs.plist";
 static const char *DEFAULT_MOUNT_BASE = ".jbroot/bindfs";
+static const char *LOG_PATH = "/var/mobile/Library/Logs/mount_bindfs.log";
+static const char *LAST_REBOOT_PATH = "/var/mobile/Library/Preferences/com.nan.auto-bindfs.lastreboot";
+static int g_log_enabled = 0;
+
+// ============================================================================
+// 日志（自动挂载时写到 jbroot/var/mobile/Library/Logs/mount_bindfs.log，可用 Filza 查看）
+// ============================================================================
+
+static void blog(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    printf("\n");
+    va_end(ap);
+    if (!g_log_enabled) return;
+    FILE *f = fopen(jbroot(LOG_PATH), "a");
+    if (!f) return;
+    struct timeval tv; gettimeofday(&tv, NULL);
+    struct tm tmv; localtime_r(&tv.tv_sec, &tmv);
+    char ts[32]; strftime(ts, sizeof(ts), "%m-%d %H:%M:%S", &tmv);
+    fprintf(f, "[%s.%03d] ", ts, (int)(tv.tv_usec / 1000));
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fprintf(f, "\n");
+    fclose(f);
+}
+
+static void log_begin(void) {
+    const char *path = jbroot(LOG_PATH);
+    char dir[PATH_MAX];
+    strlcpy(dir, path, sizeof(dir));
+    char *slash = strrchr(dir, '/');
+    if (slash) { *slash = '\0'; mkdir(dir, 0755); }
+    // 日志超过 64KB 就清空，避免无限增长
+    struct stat st;
+    if (stat(path, &st) == 0 && st.st_size > 64 * 1024) unlink(path);
+    g_log_enabled = 1;
+}
+
+// ============================================================================
+// 进程检测：找 SpringBoard，读取它的启动时间
+// ============================================================================
+
+// 返回 SpringBoard 已运行的秒数；未运行返回 -1
+static double springboard_uptime(void) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t size = 0;
+    if (sysctl(mib, 3, NULL, &size, NULL, 0) != 0 || size == 0) return -1;
+    size += size / 4;
+    struct kinfo_proc *procs = malloc(size);
+    if (!procs) return -1;
+    if (sysctl(mib, 3, procs, &size, NULL, 0) != 0) { free(procs); return -1; }
+    int n = (int)(size / sizeof(struct kinfo_proc));
+    double up = -1;
+    struct timeval now; gettimeofday(&now, NULL);
+    for (int i = 0; i < n; i++) {
+        if (strcmp(procs[i].kp_proc.p_comm, "SpringBoard") == 0) {
+            struct timeval st = procs[i].kp_proc.p_starttime;
+            up = (now.tv_sec - st.tv_sec) + (now.tv_usec - st.tv_usec) / 1e6;
+            if (up < 0) up = 0;
+            break;
+        }
+    }
+    free(procs);
+    return up;
+}
+
+// 等桌面真正起来：收到 finishedstartup 通知，或 SpringBoard 已稳定运行 20 秒以上
+static int wait_for_springboard_ready(int token, int token_ok, int timeout_sec) {
+    for (int waited = 0; waited < timeout_sec * 2; waited++) {
+        if (token_ok) {
+            int changed = 0;
+            if (notify_check(token, &changed) == NOTIFY_STATUS_OK && changed && waited > 0) {
+                blog("[=] SpringBoard finishedstartup received");
+                return 1;
+            }
+        }
+        double up = springboard_uptime();
+        if (up >= 20.0) {
+            blog("[=] SpringBoard running for %.1fs, treat as ready", up);
+            return 1;
+        }
+        usleep(500000);
+    }
+    return 0;
+}
 
 // ============================================================================
 // 工具函数
@@ -152,7 +246,7 @@ static int mkdir_p(const char *path) {
     return mkdir(tmp, 0755);
 }
 
-static int copy_recursive(const char *src, const char *dst) {
+__attribute__((unused)) static int copy_recursive(const char *src, const char *dst) {
     struct stat st;
     if (stat(src, &st) != 0) return -1;
     
@@ -191,7 +285,7 @@ static int copy_recursive(const char *src, const char *dst) {
 
 static int rm_rf(const char *path) {
     struct stat st;
-    if (stat(path, &st) != 0) return 0;
+    if (lstat(path, &st) != 0) return 0;
     if (S_ISDIR(st.st_mode)) {
         DIR *d = opendir(path);
         if (d) {
@@ -210,11 +304,11 @@ static int rm_rf(const char *path) {
 }
 
 static int copy_dir(const char *src, const char *dst) {
-    // 删除已存在的目标
-    if (access(dst, F_OK) == 0) {
-        rm_rf(dst);
-    }
-    // 创建父目录
+    // 先复制到临时目录，全部成功后再改名，避免留下残缺副本被下次直接挂载
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s.bindfs-tmp", dst);
+    rm_rf(tmp);
+
     char parent[PATH_MAX];
     strlcpy(parent, dst, sizeof(parent));
     char *slash = strrchr(parent, '/');
@@ -222,7 +316,20 @@ static int copy_dir(const char *src, const char *dst) {
         *slash = '\0';
         mkdir_p(parent);
     }
-    return copy_recursive(src, dst);
+
+    // COPYFILE_ALL 保留权限/属主/xattr，NOFOLLOW 保留符号链接本身
+    if (copyfile(src, tmp, NULL, COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_NOFOLLOW) != 0) {
+        blog("copyfile %s -> %s failed: %s", src, tmp, strerror(errno));
+        rm_rf(tmp);
+        return -1;
+    }
+    if (access(dst, F_OK) == 0) rm_rf(dst);
+    if (rename(tmp, dst) != 0) {
+        blog("rename %s -> %s failed: %s", tmp, dst, strerror(errno));
+        rm_rf(tmp);
+        return -1;
+    }
+    return 0;
 }
 
 // ============================================================================
@@ -254,12 +361,12 @@ typedef struct { const char *source; const char *dest; } mount_args_t;
 
 static int with_ucred(int (*action)(void *), void *ctx) {
     if (jbclient_root_steal_ucred == NULL) {
-        fprintf(stderr, "jbclient_root_steal_ucred not available\n");
+        blog("jbclient_root_steal_ucred not available");
         return 1;
     }
     uint64_t orgUcred = 0;
     if (jbclient_root_steal_ucred(0, &orgUcred) != 0) {
-        fprintf(stderr, "Failed to steal kernel ucred\n");
+        blog("Failed to steal kernel ucred");
         return 1;
     }
     int ret = action(ctx);
@@ -270,14 +377,14 @@ static int with_ucred(int (*action)(void *), void *ctx) {
 static int do_mount_action(void *ctx) {
     mount_args_t *a = ctx;
     int ret = mount("bindfs", a->dest, MNT_RDONLY, (void *)a->source);
-    if (ret != 0) perror("mount failed");
+    if (ret != 0) blog("mount %s -> %s failed: %s", a->source, a->dest, strerror(errno));
     return ret;
 }
 
 static int do_unmount_action(void *ctx) {
     const char *path = ctx;
     int ret = unmount(path, MNT_FORCE);
-    if (ret != 0) perror("unmount failed");
+    if (ret != 0) blog("unmount %s failed: %s", path, strerror(errno));
     return ret;
 }
 
@@ -325,7 +432,7 @@ static int handle_one_path(const char *path_in, const char *mount_base, int copy
         return 0;
     }
     
-    printf("Will mount \"%s\" -> \"%s\"\n", dst, real_path);
+    blog("Will mount \"%s\" -> \"%s\"", dst, real_path);
     
     if (is_bindfs_mounted(real_path)) {
         if (copy_mode != 1) {
@@ -341,6 +448,7 @@ static int handle_one_path(const char *path_in, const char *mount_base, int copy
     }
     
     if (need_copy) {
+        blog("copying %s -> %s", real_path, dst);
         if (copy_dir(real_path, dst) != 0) {
             printf("status: Failure\nLog: copy failed\n");
             return 1;
@@ -353,26 +461,9 @@ static int handle_one_path(const char *path_in, const char *mount_base, int copy
         printf("status: Failure\nLog: mount failed\n");
         return 1;
     }
+    blog("mounted %s", real_path);
     printf("status: Success\n");
     return 0;
-}
-
-// ============================================================================
-// 多线程处理
-// ============================================================================
-
-typedef struct {
-    const char *path;
-    const char *mount_base;
-    int copy_mode;
-    int is_unmount;
-    int result;
-} thread_args_t;
-
-static void *thread_worker(void *arg) {
-    thread_args_t *a = arg;
-    a->result = handle_one_path(a->path, a->mount_base, a->copy_mode, a->is_unmount);
-    return NULL;
 }
 
 // ============================================================================
@@ -546,14 +637,32 @@ int main(int argc, char *argv[]) {
     
     // ---------- --auto ----------
     if (is_auto) {
-        if (access(jbroot("/basebin/.safe_mode"), F_OK) == 0) { CFRelease(prefs); return 0; }
-        if (access(rootfs("/var/mobile/.not_auto_mount"), F_OK) == 0) { CFRelease(prefs); return 0; }
+        log_begin();
+        blog("==== auto mount start (0.7.5) pid=%d ====", getpid());
+        if (access(jbroot("/basebin/.safe_mode"), F_OK) == 0) { blog("safe mode, skip"); CFRelease(prefs); return 0; }
+        if (access(rootfs("/var/mobile/.not_auto_mount"), F_OK) == 0) { blog(".not_auto_mount present, skip"); CFRelease(prefs); return 0; }
         
         CFBooleanRef enable = CFDictionaryGetValue(prefs, CFSTR("Enable"));
-        if (enable && !CFBooleanGetValue(enable)) { CFRelease(prefs); return 0; }
+        if (enable && !CFBooleanGetValue(enable)) { blog("disabled, skip"); CFRelease(prefs); return 0; }
         
         CFArrayRef arr = CFDictionaryGetValue(prefs, CFSTR("path"));
-        if (!arr || CFArrayGetCount(arr) == 0) { CFRelease(prefs); return 0; }
+        if (!arr || CFArrayGetCount(arr) == 0) { blog("no paths, skip"); CFRelease(prefs); return 0; }
+
+        // 关键修复：越狱后的用户空间重启期间（菊花界面）不做任何事，
+        // 等 SpringBoard 完全起来，再走和“立即挂载 + 重启桌面”一样的流程
+        int sb_token = 0;
+        int sb_token_ok = notify_register_check("com.apple.springboard.finishedstartup", &sb_token) == NOTIFY_STATUS_OK;
+        if (sb_token_ok) { int c; notify_check(sb_token, &c); }
+        blog("[=] waiting for SpringBoard (uptime now %.1fs)...", springboard_uptime());
+        if (!wait_for_springboard_ready(sb_token, sb_token_ok, 300)) {
+            blog("[!] SpringBoard not ready after 300s, give up auto mount");
+            if (sb_token_ok) notify_cancel(sb_token);
+            CFRelease(prefs);
+            return 0;
+        }
+        if (sb_token_ok) notify_cancel(sb_token);
+        // 再多等 3 秒，让开机阶段的服务稳定下来
+        sleep(3);
         
         for (CFIndex i = 0; i < CFArrayGetCount(arr) && path_count < MAX_PATHS; i++) {
             CFStringRef s = CFArrayGetValueAtIndex(arr, i);
@@ -615,8 +724,18 @@ int main(int argc, char *argv[]) {
     }
     strip_trailing_slash(mount_base);
     
-    unlink(jbroot("/.bindfs"));
-    symlink(mount_base, jbroot("/.bindfs"));
+    // 挂载根为 .jbroot 时，.bindfs 会变成指向 jbroot 自己的链接（死循环），这种情况不建链接
+    {
+        char jbr[PATH_MAX];
+        strlcpy(jbr, jbroot("/"), sizeof(jbr));
+        strip_trailing_slash(jbr);
+        unlink(jbroot("/.bindfs"));
+        if (strcmp(jbr, mount_base) != 0) {
+            symlink(mount_base, jbroot("/.bindfs"));
+        } else {
+            blog("mount root is jbroot itself, skip .bindfs symlink");
+        }
+    }
     
     // ---------- -m 指定一对一映射 ----------
     if (is_mount && map_src && map_dst) {
@@ -642,30 +761,19 @@ int main(int argc, char *argv[]) {
         return 0;
     }
     
-    // ---------- 多线程并发处理 ----------
-    pthread_t threads[MAX_PATHS];
-    thread_args_t args[MAX_PATHS];
-    
-    for (int i = 0; i < path_count; i++) {
-        args[i].path = paths[i];
-        args[i].mount_base = mount_base;
-        args[i].copy_mode = copy_mode;
-        args[i].is_unmount = is_unmount;
-        args[i].result = 0;
-        pthread_create(&threads[i], NULL, thread_worker, &args[i]);
-    }
-    
+    // ---------- 逐个处理（不再多线程：ucred 是整个进程共用的，并发 steal/restore 会互相覆盖）----------
     int exit_status = 0;
     int mounted_count = 0;
     for (int i = 0; i < path_count; i++) {
-        pthread_join(threads[i], NULL);
-        if (args[i].result == 0) mounted_count++;
-        else if (args[i].result != 2) exit_status = 1;
+        int r = handle_one_path(paths[i], mount_base, copy_mode, is_unmount);
+        if (r == 0) mounted_count++;
+        else if (r != 2) exit_status = 1;
         free(paths[i]);
     }
+    if (is_auto) blog("[=] done: mounted=%d status=%d", mounted_count, exit_status);
     
     // 自动模式：至少有一个真正新挂载才生效
-    if (is_auto && exit_status == 0 && mounted_count > 0) {
+    if (is_auto && mounted_count > 0) {
         // 读取延时（number 格式）
         CFNumberRef sleep_cf = CFDictionaryGetValue(prefs, CFSTR("sleep"));
         float sleep_sec = 0;
@@ -673,7 +781,7 @@ int main(int argc, char *argv[]) {
             CFNumberGetValue(sleep_cf, kCFNumberFloatType, &sleep_sec);
         }
         if (sleep_sec > 0) {
-            printf("[=] Sleep %.1f seconds...\n", sleep_sec);
+            blog("[=] Sleep %.1f seconds...", sleep_sec);
             usleep((useconds_t)(sleep_sec * 1000000));
         }
         
@@ -683,12 +791,26 @@ int main(int argc, char *argv[]) {
             CFNumberGetValue(reboot_cf, kCFNumberIntType, &mode);
         }
         
+        if (mode != 2) {
+            // 防循环：距上次自动重启用户空间不到 10 分钟就不再重启
+            time_t now = time(NULL), last = 0;
+            FILE *lf = fopen(jbroot(LAST_REBOOT_PATH), "r");
+            if (lf) { long v = 0; if (fscanf(lf, "%ld", &v) == 1) last = (time_t)v; fclose(lf); }
+            if (last && now - last >= 0 && now - last < 600) {
+                blog("[!] userspace reboot %lds ago, fall back to restart desktop to avoid loop", (long)(now - last));
+                mode = 2;
+            } else {
+                lf = fopen(jbroot(LAST_REBOOT_PATH), "w");
+                if (lf) { fprintf(lf, "%ld\n", (long)now); fclose(lf); }
+            }
+        }
+        
         if (mode == 2) {
-            printf("[=] Restart desktop...\n");
+            blog("[=] Restart desktop...");
             run_cmd(jbroot("/usr/bin/killall"), "-9", "cfprefsd");
             run_cmd(jbroot("/usr/bin/killall"), "-9", "backboardd");
         } else {
-            printf("[=] Reboot userspace...\n");
+            blog("[=] Reboot userspace...");
             execl(jbroot("/usr/bin/launchctl"), "launchctl", "reboot", "userspace", (char *)NULL);
             perror("execl launchctl failed");
         }
