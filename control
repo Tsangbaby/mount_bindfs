@@ -1,9 +1,10 @@
 Package: com.nan.bindfs
 Name: mount_bindfs
-Version: 0.7.5
+Version: 0.7.5.1
 Architecture: iphoneos-arm64
 Description: bindfs mount tool
 Maintainer: zhaonan
 Author: zhaonan
 Section: System
+Icon: https://raw.githubusercontent.com/Tsangbaby/mount_bindfs/fix/boot-hang/icon.png
 Depends: firmware (>= 14.0), preferenceloader
